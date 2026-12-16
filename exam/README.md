@@ -2,13 +2,13 @@
 
 ## Что настроено
 
-Три HAR-файла сопоставлены в переданном порядке:
+Папки соответствуют заданиям A, B и C в All Cups.
 
 | Папка | CUPS task | Рабочая область |
 | --- | ---: | --- |
-| `task-1` | `3779` | `/project_seminar_exam/1985/3779` |
-| `task-2` | `3780` | `/project_seminar_exam/1985/3780` |
-| `task-3` | `3778` | `/project_seminar_exam/1985/3778` |
+| `task-1` (A) | `3778` | `/project_seminar_exam/1985/3778` |
+| `task-2` (B) | `3779` | `/project_seminar_exam/1985/3779` |
+| `task-3` (C) | `3780` | `/project_seminar_exam/1985/3780` |
 
 Общий загрузчик `scripts/upload.py` повторяет запросы браузера:
 
