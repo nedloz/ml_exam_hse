@@ -1,0 +1,107 @@
+name: Submit exam solution
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "exam/task-*/submissions/current/submission.csv"
+  workflow_dispatch:
+    inputs:
+      task:
+        description: Which task should be submitted?
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - task-1
+          - task-2
+          - task-3
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    name: Detect changed submissions
+    runs-on: ubuntu-latest
+    outputs:
+      tasks: ${{ steps.tasks.outputs.tasks }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Build task matrix
+        id: tasks
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+          MANUAL_TASK: ${{ inputs.task || 'all' }}
+        run: >-
+          python exam/scripts/detect_changed_tasks.py
+          --event "$EVENT_NAME"
+          --before "$BEFORE_SHA"
+          --sha "$CURRENT_SHA"
+          --manual "$MANUAL_TASK"
+
+  submit:
+    name: Submit ${{ matrix.task }}
+    needs: detect
+    if: ${{ needs.detect.outputs.tasks != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJSON(needs.detect.outputs.tasks) }}
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
+      CUPS_COOKIE: ${{ secrets.CUPS_COOKIE }}
+      CUPS_CSRF: ${{ secrets.CUPS_CSRF }}
+      TASK_1_ID: ${{ vars.TASK_1_ID }}
+      TASK_1_URL: ${{ vars.TASK_1_URL }}
+      TASK_2_ID: ${{ vars.TASK_2_ID }}
+      TASK_2_URL: ${{ vars.TASK_2_URL }}
+      TASK_3_ID: ${{ vars.TASK_3_ID }}
+      TASK_3_URL: ${{ vars.TASK_3_URL }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install uploader dependency
+        run: python -m pip install -r exam/requirements.txt
+
+      - name: Validate uploader
+        run: python -m py_compile exam/scripts/upload.py exam/scripts/detect_changed_tasks.py
+
+      - name: Validate CSV
+        run: python exam/scripts/upload.py --task "${{ matrix.task }}" --dry-run
+
+      - name: Upload and notify
+        run: >-
+          python exam/scripts/upload.py
+          --task "${{ matrix.task }}"
+          --receipt "exam/${{ matrix.task }}/submissions/run-result.json"
+
+      - name: Preserve submitted CSV and result
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.task }}-${{ github.sha }}
+          path: |
+            exam/${{ matrix.task }}/submissions/current/submission.csv
+            exam/${{ matrix.task }}/submissions/run-result.json
+          if-no-files-found: error
+          retention-days: 90
+
