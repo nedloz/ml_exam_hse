@@ -17,6 +17,7 @@ Thumbs.db
 exam/task-*/submissions/run-result.json
 
 # Secrets must never be committed
+.secrets/
 .env
 .env.*
 !.env.example

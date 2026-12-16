@@ -21,6 +21,7 @@ import requests
 ROOT = Path(__file__).resolve().parents[2]
 TASKS = {"task-1", "task-2", "task-3"}
 BASE = "https://cups.online"
+DEFAULT_TIMEOUT = 30
 
 
 class UploadError(RuntimeError):
@@ -39,6 +40,17 @@ def load_config(task: str) -> dict[str, Any]:
         raise UploadError(f"Не удалось прочитать {path.relative_to(ROOT)}: {error}") from error
     if not isinstance(config, dict):
         raise UploadError("task.json должен содержать JSON-объект")
+    return config
+
+
+def load_exam_config() -> dict[str, Any]:
+    path = ROOT / "exam" / "cups.json"
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise UploadError(f"Не удалось прочитать {path.relative_to(ROOT)}: {error}") from error
+    if not isinstance(config, dict):
+        raise UploadError("cups.json должен содержать JSON-объект")
     return config
 
 
@@ -135,7 +147,7 @@ def status(task_id: int, headers: dict[str, str]) -> list[dict[str, Any]]:
             f"{BASE}/api_v2/task/{task_id}/uploaded_solutions/",
             params={"page_size": 100},
             headers=headers,
-            timeout=30,
+            timeout=DEFAULT_TIMEOUT,
         )
         response.raise_for_status()
         payload = response.json()
@@ -163,7 +175,7 @@ def upload(
             f"{BASE}/api_v2/task/{task_id}/upload_solution/generate_link/",
             params={"filename": path.name, "is_sandbox": 0},
             headers=headers,
-            timeout=30,
+            timeout=DEFAULT_TIMEOUT,
         )
         response.raise_for_status()
         link = response.json()["data"]
@@ -181,15 +193,37 @@ def upload(
             headers={**headers, "X-CSRFToken": csrf, "Origin": BASE},
             files={
                 "solution_link_id": (None, str(link["file_link_id"])),
+                "ml_file_format": (None, "1"),
                 "comment": (None, comment),
             },
-            timeout=30,
+            timeout=DEFAULT_TIMEOUT,
         )
         response.raise_for_status()
     except (requests.RequestException, ValueError, KeyError) as error:
         if isinstance(error, requests.RequestException):
             raise response_error(error) from error
         raise UploadError("CUPS вернул неожиданный ответ при загрузке") from error
+
+
+def numeric_score(value: Any) -> float | int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    return None
+
+
+def submission_score(row: dict[str, Any]) -> float | int | None:
+    score = row.get("score")
+    if isinstance(score, dict):
+        for key in ("public", "private"):
+            value = numeric_score(score.get(key))
+            if value is not None:
+                return value
+    value = numeric_score(score)
+    if value is not None:
+        return value
+    return numeric_score(row.get("complete_score"))
 
 
 def wait_for_result(
@@ -213,7 +247,11 @@ def wait_for_result(
         state = str(row.get("state", "")).lower()
         if state in failed_states:
             raise UploadError(f"Проверка CUPS завершилась со статусом {state}")
-        if row.get("score") is not None:
+        if row.get("error_message"):
+            raise UploadError(f"Ошибка проверки CUPS: {row['error_message']}")
+        score = submission_score(row)
+        if score is not None:
+            row["submission_score"] = score
             return row
         print(f"Проверка ещё идёт ({attempt}/{attempts}, state={state or 'unknown'})")
     if last_row is not None:
@@ -221,14 +259,83 @@ def wait_for_result(
     raise UploadError("Не нашли загруженное решение в списке CUPS")
 
 
-def first_value(row: dict[str, Any], names: tuple[str, ...]) -> Any:
-    for name in names:
-        if row.get(name) is not None:
-            return row[name]
-    return None
+def get_json(
+    url: str,
+    *,
+    headers: dict[str, str],
+    params: dict[str, Any] | None = None,
+) -> Any:
+    try:
+        response = requests.get(url, params=params, headers=headers, timeout=DEFAULT_TIMEOUT)
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as error:
+        raise response_error(error) from error
+    except ValueError as error:
+        raise UploadError("CUPS вернул некорректный JSON рейтинга") from error
 
 
-def telegram_text(display_name: str, result: dict[str, Any] | None, error: str | None) -> str:
+def get_ranking(
+    exam_config: dict[str, Any],
+    task_id: int,
+    headers: dict[str, str],
+) -> dict[str, Any]:
+    contest_slug = str(exam_config["contest_slug"])
+    round_id = int(exam_config["round_id"])
+    user_id = int(os.getenv("CUPS_USER_ID", "") or exam_config["user_id"])
+    url: str | None = f"{BASE}/api_v2/contests/{contest_slug}/result/"
+    params: dict[str, Any] | None = {"round": round_id, "page_size": 100}
+    participant: dict[str, Any] | None = None
+    participants = 0
+
+    while url:
+        payload = get_json(url, headers=headers, params=params)
+        if not isinstance(payload, dict):
+            raise UploadError("Неожиданный формат общей таблицы CUPS")
+        participants = int(payload.get("totals") or participants)
+        for row in payload.get("results", []):
+            if isinstance(row, dict) and (row.get("user") or {}).get("id") == user_id:
+                participant = row
+                break
+        if participant is not None:
+            break
+        url = payload.get("next")
+        params = None
+
+    if participant is None:
+        raise UploadError(f"Пользователь {user_id} не найден в таблице CUPS")
+
+    task_payload = get_json(
+        f"{BASE}/api_v2/round/{round_id}/task_results/",
+        headers=headers,
+        params={"task_id": task_id, "user_id": user_id},
+    )
+    task_score = None
+    if isinstance(task_payload, list) and task_payload:
+        task_score = numeric_score(task_payload[0].get("score"))
+
+    return {
+        "rank": participant.get("rank"),
+        "participants": participants,
+        "total_score": numeric_score(participant.get("score")),
+        "task_score": task_score,
+    }
+
+
+def format_metric(value: Any) -> str:
+    if isinstance(value, bool) or value is None:
+        return "—"
+    if isinstance(value, (int, float)):
+        return f"{value:.6f}".rstrip("0").rstrip(".")
+    return str(value)
+
+
+def telegram_text(
+    display_name: str,
+    result: dict[str, Any] | None,
+    ranking: dict[str, Any] | None,
+    error: str | None,
+) -> str:
     actor = os.getenv("GITHUB_ACTOR", "unknown")
     repository = os.getenv("GITHUB_REPOSITORY", "")
     sha = os.getenv("GITHUB_SHA", "")
@@ -240,12 +347,19 @@ def telegram_text(display_name: str, result: dict[str, Any] | None, error: str |
         ]
     else:
         assert result is not None
-        rank = first_value(result, ("rank", "place", "position"))
+        ranking = ranking or {}
+        rank = ranking.get("rank")
+        participants = ranking.get("participants")
+        place = format_metric(rank)
+        if rank is not None and participants:
+            place = f"{place} из {participants}"
         lines = [
             "✅ <b>Решение загружено в CUPS</b>",
             f"📌 {html.escape(display_name)}",
-            f"🏆 Место: <b>{html.escape(str(rank if rank is not None else '—'))}</b>",
-            f"📈 Результат: <b>{html.escape(str(result.get('score', '—')))}</b>",
+            f"🧪 Коэффициент решения: <b>{format_metric(result.get('submission_score'))}</b>",
+            f"⭐ Коэффициент задания в таблице: <b>{format_metric(ranking.get('task_score'))}</b>",
+            f"🏆 Место: <b>{html.escape(place)}</b>",
+            f"📊 Общий коэффициент: <b>{format_metric(ranking.get('total_score'))}</b>",
             f"🔄 Статус: {html.escape(str(result.get('state', '—')))}",
         ]
     lines.append(f"👤 {html.escape(actor)}")
@@ -275,13 +389,21 @@ def notify_telegram(text: str) -> None:
         raise UploadError("Не удалось отправить сообщение в Telegram") from error
 
 
-def write_receipt(path: Path, task: str, result: dict[str, Any]) -> None:
+def write_receipt(
+    path: Path,
+    task: str,
+    result: dict[str, Any],
+    ranking: dict[str, Any],
+) -> None:
     receipt = {
         "task": task,
         "id": result.get("id"),
         "state": result.get("state"),
-        "score": result.get("score"),
-        "rank": first_value(result, ("rank", "place", "position")),
+        "submission_score": result.get("submission_score"),
+        "task_score": ranking.get("task_score"),
+        "rank": ranking.get("rank"),
+        "participants": ranking.get("participants"),
+        "total_score": ranking.get("total_score"),
         "commit": os.getenv("GITHUB_SHA") or None,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -308,6 +430,7 @@ def main() -> int:
     display_name = args.task
     try:
         config = load_config(args.task)
+        exam_config = load_exam_config()
         display_name = str(config.get("display_name", args.task))
         columns, rows = validate_csv(submission_path(args.task))
         task_id, task_url = task_settings(args.task, config)
@@ -325,16 +448,27 @@ def main() -> int:
             int(config.get("poll_attempts", 30)),
             float(config.get("poll_interval_seconds", 10)),
         )
+        ranking_delay = float(exam_config.get("ranking_delay_seconds", 5))
+        if ranking_delay > 0:
+            time.sleep(ranking_delay)
+        ranking = get_ranking(
+            exam_config,
+            task_id,
+            cups_headers(cookie, task_url),
+        )
         if args.receipt:
-            write_receipt(args.receipt, args.task, result)
-        notify_telegram(telegram_text(display_name, result, None))
-        print(f"Готово: {display_name}, score={result.get('score')}")
+            write_receipt(args.receipt, args.task, result, ranking)
+        notify_telegram(telegram_text(display_name, result, ranking, None))
+        print(
+            f"Готово: {display_name}, score={result.get('submission_score')}, "
+            f"rank={ranking.get('rank')}"
+        )
         return 0
     except UploadError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         if not args.dry_run:
             try:
-                notify_telegram(telegram_text(display_name, None, str(error)))
+                notify_telegram(telegram_text(display_name, None, None, str(error)))
             except UploadError as notify_error:
                 print(f"ERROR: {notify_error}", file=sys.stderr)
         return 1

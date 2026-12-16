@@ -1,6 +1,28 @@
 # Экзаменационные задания
 
-Для каждого задания подготовлен одинаковый каркас:
+## Что настроено
+
+Три HAR-файла сопоставлены в переданном порядке:
+
+| Папка | CUPS task | Рабочая область |
+| --- | ---: | --- |
+| `task-1` | `3779` | `/project_seminar_exam/1985/3779` |
+| `task-2` | `3780` | `/project_seminar_exam/1985/3780` |
+| `task-3` | `3778` | `/project_seminar_exam/1985/3778` |
+
+Общий загрузчик `scripts/upload.py` повторяет запросы браузера:
+
+1. получает временную ссылку через `generate_link`;
+2. загружает CSV методом `PUT`;
+3. подтверждает загрузку через `upload_solution`, передавая `solution_link_id`, `ml_file_format=1` и `comment`;
+4. ждёт числовой public/private score в `uploaded_solutions`;
+5. получает место и общий коэффициент из общей таблицы;
+6. получает коэффициент конкретного задания через `task_results` с параметром `user_id`;
+7. отправляет сводку в Telegram и сохраняет JSON-результат как GitHub artifact.
+
+Параметры экзамена лежат в `cups.json`, параметры заданий — в `task-N/task.json`.
+
+## Структура задания
 
 ```text
 task-N/
@@ -10,20 +32,44 @@ task-N/
 │   ├── current/submission.csv   # актуальный файл, запускает Action
 │   └── archive/                 # важные прошлые версии
 ├── README.md
-└── task.json                    # пустые task_id и task_url до получения роутов
+└── task.json
 ```
 
-Общий `scripts/upload.py` повторяет cookie-based загрузку из остальных работ: `generate_link`, загрузка CSV по выданной ссылке, `upload_solution` с CSRF и опрос статуса.
+## Подключение Telegram-бота
 
-Пока роуты не предоставлены, `task_id` и `task_url` намеренно оставлены пустыми. Позже их можно записать в `task-N/task.json` или в GitHub repository variables `TASK_N_ID` и `TASK_N_URL`. Разбор места в таблице также добавляется после получения формата ответа таблицы.
+1. Откройте `@BotFather`, выполните `/newbot` и сохраните выданный token.
+2. Для личных уведомлений напишите новому боту `/start`. Для группы добавьте бота в группу и отправьте там команду `/start@имя_бота`.
+3. Откройте в браузере `https://api.telegram.org/bot<TOKEN>/getUpdates` и найдите `message.chat.id`. У группы ID обычно отрицательный.
+4. Если используется отдельная тема forum-группы, возьмите `message_thread_id` из того же ответа.
 
-GitHub Secrets, которые будет использовать workflow:
+## Настройка GitHub Actions
 
-- `CUPS_COOKIE`
-- `CUPS_CSRF`
-- `TELEGRAM_BOT_TOKEN`
-- `TELEGRAM_CHAT_ID`
-- `TELEGRAM_THREAD_ID` — необязательно, только для темы Telegram-группы
+Откройте репозиторий → **Settings → Secrets and variables → Actions → Secrets → New repository secret** и добавьте:
 
-Рабочий порядок: писать код в `src/`/`notebooks/`, сохранять важные старые CSV в `submissions/archive/`, а новый файл класть строго в `submissions/current/submission.csv`. После попадания этого файла в `main` workflow обработает изменённое задание.
+| Secret | Что положить |
+| --- | --- |
+| `CUPS_COOKIE` | целиком значение заголовка `Cookie` из авторизованного запроса к `cups.online` |
+| `CUPS_CSRF` | значение заголовка `X-CSRFToken` из POST `upload_solution` |
+| `TELEGRAM_BOT_TOKEN` | token от BotFather |
+| `TELEGRAM_CHAT_ID` | найденный `message.chat.id` |
+| `TELEGRAM_THREAD_ID` | необязательно, ID темы Telegram |
+
+Cookie не попал в экспортированные HAR: массив `cookies` пуст и заголовок `Cookie` отсутствует. Его нужно взять в DevTools браузера: **Network → любой запрос к cups.online → Request Headers → Cookie**. При истечении сессии обновите `CUPS_COOKIE` и `CUPS_CSRF` в Secrets.
+
+Для локального запуска можно создать игнорируемый git-файл `.secrets/cups.env`:
+
+```text
+COOKIE='...'
+CSRF='...'
+```
+
+## Работа команды
+
+1. Пишите код в `src/` и `notebooks/`.
+2. Важные прошлые CSV складывайте в `submissions/archive/`.
+3. Новый файл сохраняйте строго как `submissions/current/submission.csv`.
+4. После push/merge в `main` workflow отправит только изменённое задание. Несколько CSV в одном коммите обрабатываются отдельными jobs.
+5. Ручной повторный запуск: **Actions → Submit exam solution → Run workflow**.
+
+Бот сообщит коэффициент нового решения, коэффициент задания в таблице, текущее место, число участников и общий коэффициент.
 

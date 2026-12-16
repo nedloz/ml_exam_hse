@@ -64,6 +64,7 @@ jobs:
       TELEGRAM_THREAD_ID: ${{ secrets.TELEGRAM_THREAD_ID }}
       CUPS_COOKIE: ${{ secrets.CUPS_COOKIE }}
       CUPS_CSRF: ${{ secrets.CUPS_CSRF }}
+      CUPS_USER_ID: ${{ vars.CUPS_USER_ID }}
       TASK_1_ID: ${{ vars.TASK_1_ID }}
       TASK_1_URL: ${{ vars.TASK_1_URL }}
       TASK_2_ID: ${{ vars.TASK_2_ID }}
@@ -83,7 +84,7 @@ jobs:
         run: python -m pip install -r exam/requirements.txt
 
       - name: Validate uploader
-        run: python -m py_compile exam/scripts/upload.py exam/scripts/detect_changed_tasks.py
+        run: python -m unittest discover -s exam/scripts/tests -v
 
       - name: Validate CSV
         run: python exam/scripts/upload.py --task "${{ matrix.task }}" --dry-run
