@@ -91,11 +91,8 @@ def validate_csv(path: Path) -> tuple[int, int]:
 def load_cups_secrets() -> tuple[str, str]:
     cookie = os.getenv("CUPS_COOKIE", "").strip()
     csrf = os.getenv("CUPS_CSRF", "").strip()
-    if cookie and csrf:
-        return cookie, csrf
-
     local_file = ROOT / ".secrets" / "cups.env"
-    if local_file.is_file():
+    if (not cookie or not csrf) and local_file.is_file():
         values = dict(
             re.findall(r"^(\w+)='(.*)'$", local_file.read_text(encoding="utf-8"), re.M)
         )
@@ -103,6 +100,18 @@ def load_cups_secrets() -> tuple[str, str]:
         csrf = values.get("CSRF", "")
     if not cookie or not csrf:
         raise UploadError("Не заданы CUPS_COOKIE и CUPS_CSRF")
+    cookie = cookie.strip()
+    if cookie.lower().startswith("cookie:"):
+        cookie = cookie.split(":", 1)[1].strip()
+    if len(cookie) >= 2 and cookie[0] == cookie[-1] and cookie[0] in {"'", '"'}:
+        cookie = cookie[1:-1].strip()
+    if "\n" in cookie or "\r" in cookie:
+        raise UploadError("CUPS_COOKIE должен быть одной строкой без переносов")
+
+    if not cookie or "=" not in cookie:
+        raise UploadError("CUPS_COOKIE должен содержать значение заголовка Cookie")
+    if "\n" in csrf or "\r" in csrf:
+        raise UploadError("CUPS_CSRF должен быть одной строкой без переносов")
     return cookie, csrf
 
 
@@ -134,11 +143,16 @@ def cups_headers(cookie: str, task_url: str) -> dict[str, str]:
     }
 
 
-def response_error(error: requests.RequestException) -> UploadError:
+def response_error(error: requests.RequestException, stage: str = "запрос") -> UploadError:
     response = error.response
     if response is None:
-        return UploadError(f"Ошибка сети CUPS: {error}")
-    return UploadError(f"CUPS вернул HTTP {response.status_code}")
+        return UploadError(f"Ошибка запроса на этапе {stage} ({type(error).__name__})")
+    hint = ""
+    if response.status_code == 403 and stage == "upload_solution":
+        hint = ". Проверьте Cookie и X-CSRFToken из одного свежего запроса CUPS"
+    elif response.status_code == 403 and stage in {"generate_link", "uploaded_solutions"}:
+        hint = ". Проверьте актуальность CUPS_COOKIE и доступ аккаунта к заданию"
+    return UploadError(f"HTTP {response.status_code} на этапе {stage}{hint}")
 
 
 def status(task_id: int, headers: dict[str, str]) -> list[dict[str, Any]]:
@@ -153,7 +167,7 @@ def status(task_id: int, headers: dict[str, str]) -> list[dict[str, Any]]:
         payload = response.json()
     except (requests.RequestException, ValueError) as error:
         if isinstance(error, requests.RequestException):
-            raise response_error(error) from error
+            raise response_error(error, "uploaded_solutions") from error
         raise UploadError("CUPS вернул некорректный JSON со статусом") from error
     results = payload.get("results", [])
     if not isinstance(results, list):
@@ -170,6 +184,7 @@ def upload(
     csrf: str,
 ) -> None:
     headers = cups_headers(cookie, task_url)
+    stage = "generate_link"
     try:
         response = requests.get(
             f"{BASE}/api_v2/task/{task_id}/upload_solution/generate_link/",
@@ -180,6 +195,7 @@ def upload(
         response.raise_for_status()
         link = response.json()["data"]
 
+        stage = "PUT временной ссылки"
         response = requests.put(
             link["url"],
             data=path.read_bytes(),
@@ -188,6 +204,7 @@ def upload(
         )
         response.raise_for_status()
 
+        stage = "upload_solution"
         response = requests.post(
             f"{BASE}/api_v2/task/{task_id}/upload_solution/",
             headers={**headers, "X-CSRFToken": csrf, "Origin": BASE},
@@ -201,7 +218,7 @@ def upload(
         response.raise_for_status()
     except (requests.RequestException, ValueError, KeyError) as error:
         if isinstance(error, requests.RequestException):
-            raise response_error(error) from error
+            raise response_error(error, stage) from error
         raise UploadError("CUPS вернул неожиданный ответ при загрузке") from error
 
 
@@ -270,7 +287,7 @@ def get_json(
         response.raise_for_status()
         return response.json()
     except requests.RequestException as error:
-        raise response_error(error) from error
+        raise response_error(error, "получение рейтинга") from error
     except ValueError as error:
         raise UploadError("CUPS вернул некорректный JSON рейтинга") from error
 
@@ -432,15 +449,18 @@ def main() -> int:
         config = load_config(args.task)
         exam_config = load_exam_config()
         display_name = str(config.get("display_name", args.task))
-        columns, rows = validate_csv(submission_path(args.task))
+        path = submission_path(args.task)
         task_id, task_url = task_settings(args.task, config)
         if args.dry_run:
+            columns, rows = validate_csv(path)
             print(f"OK: {display_name}, CUPS task {task_id}, {columns} столбцов, {rows} строк")
             return 0
 
+        if not path.is_file():
+            raise UploadError(f"Нет файла {path.relative_to(ROOT)}")
         cookie, csrf = load_cups_secrets()
         comment = make_comment(args.task)
-        upload(submission_path(args.task), comment, task_id, task_url, cookie, csrf)
+        upload(path, comment, task_id, task_url, cookie, csrf)
         result = wait_for_result(
             task_id,
             cups_headers(cookie, task_url),

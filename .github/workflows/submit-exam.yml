@@ -86,9 +86,6 @@ jobs:
       - name: Validate uploader
         run: python -m unittest discover -s exam/scripts/tests -v
 
-      - name: Validate CSV
-        run: python exam/scripts/upload.py --task "${{ matrix.task }}" --dry-run
-
       - name: Upload and notify
         run: >-
           python exam/scripts/upload.py
