@@ -62,8 +62,8 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(result["task_score"], 0.8455)
         self.assertEqual(get_json.call_args_list[1].kwargs["params"]["user_id"], 1219013)
 
-    def test_task_mapping_matches_har_order(self) -> None:
-        expected = {"task-1": 3779, "task-2": 3780, "task-3": 3778}
+    def test_task_mapping_matches_cups_task_order(self) -> None:
+        expected = {"task-1": 3778, "task-2": 3779, "task-3": 3780}
         for task, task_id in expected.items():
             config = json.loads(
                 (upload.ROOT / "exam" / task / "task.json").read_text(encoding="utf-8")
