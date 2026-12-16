@@ -108,14 +108,8 @@ def load_cups_secrets() -> tuple[str, str]:
     if "\n" in cookie or "\r" in cookie:
         raise UploadError("CUPS_COOKIE должен быть одной строкой без переносов")
 
-    cookie_parts = {
-        name.strip(): value.strip()
-        for item in cookie.split(";")
-        if "=" in item
-        for name, value in [item.split("=", 1)]
-    }
-    if not cookie_parts.get("sessionid"):
-        raise UploadError("В CUPS_COOKIE отсутствует sessionid")
+    if not cookie or "=" not in cookie:
+        raise UploadError("CUPS_COOKIE должен содержать значение заголовка Cookie")
     if "\n" in csrf or "\r" in csrf:
         raise UploadError("CUPS_CSRF должен быть одной строкой без переносов")
     return cookie, csrf
