@@ -449,15 +449,18 @@ def main() -> int:
         config = load_config(args.task)
         exam_config = load_exam_config()
         display_name = str(config.get("display_name", args.task))
-        columns, rows = validate_csv(submission_path(args.task))
+        path = submission_path(args.task)
         task_id, task_url = task_settings(args.task, config)
         if args.dry_run:
+            columns, rows = validate_csv(path)
             print(f"OK: {display_name}, CUPS task {task_id}, {columns} столбцов, {rows} строк")
             return 0
 
+        if not path.is_file():
+            raise UploadError(f"Нет файла {path.relative_to(ROOT)}")
         cookie, csrf = load_cups_secrets()
         comment = make_comment(args.task)
-        upload(submission_path(args.task), comment, task_id, task_url, cookie, csrf)
+        upload(path, comment, task_id, task_url, cookie, csrf)
         result = wait_for_result(
             task_id,
             cups_headers(cookie, task_url),
