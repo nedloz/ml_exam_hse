@@ -42,7 +42,7 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(files["ml_file_format"], (None, "1"))
         self.assertEqual(files["comment"], (None, "comment"))
 
-    def test_ranking_uses_user_id_and_task_result(self) -> None:
+    def test_ranking_uses_user_id_across_task_leaderboard_pages(self) -> None:
         leaderboard = {
             "totals": 22,
             "next": None,
@@ -50,8 +50,19 @@ class UploadTests(unittest.TestCase):
                 {"user": {"id": 1219013}, "rank": 12, "score": 2.6849},
             ],
         }
-        task_results = [{"score": 0.8455}]
-        with patch.object(upload, "get_json", side_effect=[leaderboard, task_results]) as get_json:
+        next_page = f"{upload.BASE}/api_v2/task/3779/leaderboard/?page=2"
+        task_first_page = {
+            "totals": 20,
+            "next": next_page,
+            "results": [{"user": {"id": 42}, "rank": 1, "score": 0.8455}],
+        }
+        task_second_page = {
+            "totals": 20,
+            "next": None,
+            "results": [{"user": {"id": 1219013}, "rank": 6, "score": 0.8455}],
+        }
+        responses = [leaderboard, [{"score": 0.8455}], task_first_page, task_second_page]
+        with patch.object(upload, "get_json", side_effect=responses) as get_json:
             result = upload.get_ranking(
                 {"contest_slug": "project_seminar_exam", "round_id": 1985, "user_id": 1219013},
                 3779,
@@ -60,7 +71,20 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(result["rank"], 12)
         self.assertEqual(result["participants"], 22)
         self.assertEqual(result["task_score"], 0.8455)
-        self.assertEqual(get_json.call_args_list[1].kwargs["params"]["user_id"], 1219013)
+        self.assertEqual(result["task_rank"], 6)
+        self.assertEqual(result["task_participants"], 20)
+        self.assertEqual(get_json.call_args_list[3].args[0], next_page)
+
+    def test_anonymous_table_uses_only_unambiguous_scores(self) -> None:
+        rows = [{"rank": 6, "score": 0.85, "user": {"login": None}}]
+        payload = {"totals": 20, "results": rows}
+        url = f"{upload.BASE}/api_v2/task/3779/leaderboard/"
+        with patch.object(upload, "get_json", return_value=payload):
+            row, _ = upload.find_leaderboard_row(url, {}, 42, {}, task_score=0.85)
+            self.assertEqual(row["rank"], 6)
+            rows.append({"rank": 7, "score": 0.85})
+            row, _ = upload.find_leaderboard_row(url, {}, 42, {}, task_score=0.85)
+            self.assertEqual(row, {})
 
     def test_task_mapping_matches_cups_task_order(self) -> None:
         expected = {"task-1": 3778, "task-2": 3779, "task-3": 3780}
@@ -75,10 +99,14 @@ class UploadTests(unittest.TestCase):
         text = upload.telegram_text(
             "Задание 1",
             {"submission_score": 0.84, "state": "checked"},
-            {"rank": 12, "participants": 22, "total_score": 2.68, "task_score": 0.85},
+            {
+                "rank": 12, "participants": 22, "total_score": 2.68,
+                "task_score": 0.85, "task_rank": 6, "task_participants": 20,
+            },
             None,
         )
         self.assertIn("12 из 22", text)
+        self.assertIn("6 из 20", text)
         self.assertIn("0.84", text)
         self.assertIn("2.68", text)
 

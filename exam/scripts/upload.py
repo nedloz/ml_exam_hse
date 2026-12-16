@@ -292,6 +292,45 @@ def get_json(
         raise UploadError("CUPS вернул некорректный JSON рейтинга") from error
 
 
+def find_leaderboard_row(
+    url: str,
+    params: dict[str, Any],
+    user_id: int,
+    headers: dict[str, str],
+    *,
+    task_score: float | int | None = None,
+    use_my_row: bool = False,
+) -> tuple[dict[str, Any], int]:
+    participants = 0
+    score_rows: list[dict[str, Any]] = []
+    visited = set()
+    page: str | None = url
+    query: dict[str, Any] | None = params
+    while page:
+        if page in visited or page.split("?", 1)[0] != url:
+            raise UploadError("Некорректная ссылка на следующую страницу таблицы CUPS")
+        visited.add(page)
+        payload = get_json(page, headers=headers, params=query)
+        if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
+            raise UploadError("Неожиданный формат таблицы CUPS")
+        participants = int(payload.get("totals") or participants)
+        own_row = payload.get("my")
+        if use_my_row and isinstance(own_row, dict) and own_row.get("rank") is not None:
+            return own_row, participants
+        for row in payload["results"]:
+            if not isinstance(row, dict):
+                continue
+            if (row.get("user") or {}).get("id") == user_id:
+                return row, participants
+            if task_score is not None and numeric_score(row.get("score")) == task_score:
+                score_rows.append(row)
+        page = payload.get("next")
+        query = None
+    if score_rows and len({row.get("rank") for row in score_rows}) == 1:
+        return score_rows[0], participants
+    return {}, participants
+
+
 def get_ranking(
     exam_config: dict[str, Any],
     task_id: int,
@@ -300,42 +339,38 @@ def get_ranking(
     contest_slug = str(exam_config["contest_slug"])
     round_id = int(exam_config["round_id"])
     user_id = int(os.getenv("CUPS_USER_ID", "") or exam_config["user_id"])
-    url: str | None = f"{BASE}/api_v2/contests/{contest_slug}/result/"
-    params: dict[str, Any] | None = {"round": round_id, "page_size": 100}
-    participant: dict[str, Any] | None = None
-    participants = 0
-
-    while url:
-        payload = get_json(url, headers=headers, params=params)
-        if not isinstance(payload, dict):
-            raise UploadError("Неожиданный формат общей таблицы CUPS")
-        participants = int(payload.get("totals") or participants)
-        for row in payload.get("results", []):
-            if isinstance(row, dict) and (row.get("user") or {}).get("id") == user_id:
-                participant = row
-                break
-        if participant is not None:
-            break
-        url = payload.get("next")
-        params = None
-
-    if participant is None:
+    participant, participants = find_leaderboard_row(
+        f"{BASE}/api_v2/contests/{contest_slug}/result/",
+        {"round": round_id, "page_size": 100},
+        user_id,
+        headers,
+    )
+    if not participant:
         raise UploadError(f"Пользователь {user_id} не найден в таблице CUPS")
 
-    task_payload = get_json(
+    task_results = get_json(
         f"{BASE}/api_v2/round/{round_id}/task_results/",
         headers=headers,
         params={"task_id": task_id, "user_id": user_id},
     )
     task_score = None
-    if isinstance(task_payload, list) and task_payload:
-        task_score = numeric_score(task_payload[0].get("score"))
-
+    if isinstance(task_results, list) and len(task_results) == 1:
+        task_score = numeric_score(task_results[0].get("score"))
+    task_row, task_participants = find_leaderboard_row(
+        f"{BASE}/api_v2/task/{task_id}/leaderboard/",
+        {"page_size": 100},
+        user_id,
+        headers,
+        task_score=task_score,
+        use_my_row=True,
+    )
     return {
         "rank": participant.get("rank"),
         "participants": participants,
         "total_score": numeric_score(participant.get("score")),
-        "task_score": task_score,
+        "task_score": task_score if task_score is not None else numeric_score(task_row.get("score")),
+        "task_rank": task_row.get("rank"),
+        "task_participants": task_participants,
     }
 
 
@@ -345,6 +380,11 @@ def format_metric(value: Any) -> str:
     if isinstance(value, (int, float)):
         return f"{value:.6f}".rstrip("0").rstrip(".")
     return str(value)
+
+
+def format_place(rank: Any, participants: Any) -> str:
+    place = format_metric(rank)
+    return f"{place} из {participants}" if rank is not None and participants else place
 
 
 def telegram_text(
@@ -365,17 +405,15 @@ def telegram_text(
     else:
         assert result is not None
         ranking = ranking or {}
-        rank = ranking.get("rank")
-        participants = ranking.get("participants")
-        place = format_metric(rank)
-        if rank is not None and participants:
-            place = f"{place} из {participants}"
+        place = format_place(ranking.get("rank"), ranking.get("participants"))
+        task_place = format_place(ranking.get("task_rank"), ranking.get("task_participants"))
         lines = [
             "✅ <b>Решение загружено в CUPS</b>",
             f"📌 {html.escape(display_name)}",
             f"🧪 Коэффициент решения: <b>{format_metric(result.get('submission_score'))}</b>",
             f"⭐ Коэффициент задания в таблице: <b>{format_metric(ranking.get('task_score'))}</b>",
-            f"🏆 Место: <b>{html.escape(place)}</b>",
+            f"🏅 Место по заданию: <b>{html.escape(task_place)}</b>",
+            f"🏆 Место в общем зачёте: <b>{html.escape(place)}</b>",
             f"📊 Общий коэффициент: <b>{format_metric(ranking.get('total_score'))}</b>",
             f"🔄 Статус: {html.escape(str(result.get('state', '—')))}",
         ]
@@ -418,6 +456,8 @@ def write_receipt(
         "state": result.get("state"),
         "submission_score": result.get("submission_score"),
         "task_score": ranking.get("task_score"),
+        "task_rank": ranking.get("task_rank"),
+        "task_participants": ranking.get("task_participants"),
         "rank": ranking.get("rank"),
         "participants": ranking.get("participants"),
         "total_score": ranking.get("total_score"),
